@@ -1,0 +1,72 @@
+# Domain guard (see .github/domain-guard.mjs): keeps the site on loonyawa.site while the domain is alive and moves it
+# back to loonyawa1.github.io if the domain is not paid or stops pointing here; moves it back when it is fixed.
+# A public repository: GitHub Actions minutes are free here.
+name: domain-guard
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+  issues: write
+  pages: write
+concurrency:
+  group: domain-guard
+  cancel-in-progress: false
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - id: g
+        run: node .github/domain-guard.mjs
+      - name: Save the switch (or a monthly keep-alive)
+        env:
+          MODE: ${{ steps.g.outputs.mode }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "domain-guard"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          last=$(git log -1 --format=%ct)
+          age=$(( ( $(date +%s) - last ) / 86400 ))
+          if [ "$MODE" = "keep" ] && [ "$age" -lt 25 ]; then
+            git checkout -- .github/domain-status.json 2>/dev/null || true
+            echo "nothing to save (last commit $age days ago)"
+            exit 0
+          fi
+          git add -A
+          git diff --cached --quiet && { echo "no changes"; exit 0; }
+          if [ "$MODE" = "keep" ]; then msg="domain-guard: keep-alive"; else msg="domain-guard: site on $MODE"; fi
+          git commit -m "$msg"
+          git push
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds" >/dev/null 2>&1 || true
+      - name: Tell the owner (an issue = an email from GitHub)
+        env:
+          MODE: ${{ steps.g.outputs.mode }}
+          DAYS: ${{ steps.g.outputs.days }}
+          REASON: ${{ steps.g.outputs.reason }}
+          REMIND: ${{ steps.g.outputs.remind }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          open_issue() {
+            if gh issue list --state open --search "\"$1\" in:title" --json title --jq '.[].title' | grep -qxF "$1"; then return; fi
+            gh issue create --title "$1" --body "$2"
+          }
+          if [ "$MODE" = "github" ]; then
+            open_issue "Сайт переехал на loonyawa1.github.io" "Домен loonyawa.site перестал работать ($REASON), поэтому сайт снова открывается по адресу https://loonyawa1.github.io/. Когда домен будет оплачен и снова будет указывать на GitHub, сайт сам вернётся на loonyawa.site."
+          elif [ "$MODE" = "domain" ]; then
+            gh issue list --state open --search "\"Сайт переехал на loonyawa1.github.io\" in:title" --json number --jq '.[].number' | xargs -r -I{} gh issue close {} --comment "Домен снова работает: сайт вернулся на https://loonyawa.site/"
+          fi
+          if [ "$REMIND" = "month" ]; then
+            open_issue "Продлите домен loonyawa.site (меньше месяца)" "До окончания оплаты домена loonyawa.site осталось $DAYS дн. Продлите его у регистратора AdminVPS. Если не продлить, сайт сам переедет на https://loonyawa1.github.io/."
+          elif [ "$REMIND" = "soon" ]; then
+            open_issue "Домен loonyawa.site: осталось меньше недели" "До окончания оплаты домена loonyawa.site осталось $DAYS дн. Продлите его у регистратора AdminVPS, иначе сайт переедет на https://loonyawa1.github.io/."
+          fi
+          if [ -z "$REMIND" ] && [ -n "$DAYS" ] && [ "$DAYS" -gt 30 ]; then
+            gh issue list --state open --search "домен loonyawa.site in:title" --json number,title --jq '.[] | select(.title | test("Продлите|меньше недели")) | .number' | xargs -r -I{} gh issue close {} --comment "Домен продлён: до окончания больше месяца."
+          fi
